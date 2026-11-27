@@ -1,0 +1,16 @@
+# Build (PyInstaller)
+build/
+dist/
+*.spec
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Dados locais (nunca enviar: faturas, perfis de navegador, logs)
+*.pdf
+*.csv
+_dados/
+*.log
