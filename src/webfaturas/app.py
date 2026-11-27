@@ -9,7 +9,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QDate, QObject, QSettings, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDateEdit, QFileDialog, QFrame,
+    QApplication, QComboBox, QDateEdit, QFileDialog, QFrame,
     QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
     QPlainTextEdit, QProgressBar, QPushButton, QVBoxLayout, QWidget,
 )
@@ -34,6 +34,7 @@ class PortalWorker(QObject):
     progress = Signal(int, int)
     sync_done = Signal(dict)
     sync_failed = Signal(str)
+    needs_login = Signal(str)  # sessão perdida: o Chrome volta a aparecer para novo login
     stopped = Signal()
 
     def __init__(self):
@@ -91,8 +92,9 @@ class PortalWorker(QObject):
         self.status.emit("A abrir o Google Chrome…")
         try:
             self.session.open()
+            self.session.set_window_state("normal")  # se já estava aberto e minimizado
             self.opened.emit(True)
-            self.status.emit("Portal aberto. Faz login com o subutilizador WebFaturas; a app deteta o login sozinha.")
+            self.status.emit("Faz login na janela do Chrome. Depois do login a app continua sozinha.")
         except Exception as exc:  # noqa: BLE001
             self.opened.emit(False)
             self.sync_failed.emit(f"Não foi possível abrir o navegador:\n{exc}")
@@ -114,6 +116,7 @@ class PortalWorker(QObject):
         try:
             if self.cancel_event.is_set():
                 raise SyncCancelled()
+            self.session.set_window_state("minimized")  # o utilizador acompanha pela app
             start, end = date.fromisoformat(start_iso), date.fromisoformat(end_iso)
             target = Path(out_dir) / kind
             self.status.emit(f"A consultar Faturas e Recibos: {KINDS[kind]['label']}…")
@@ -133,18 +136,35 @@ class PortalWorker(QObject):
         except SyncCancelled:
             self.sync_failed.emit("Sincronização cancelada. Os PDFs já gerados ficaram guardados.")
         except NotLoggedIn as exc:
-            self.sync_failed.emit(str(exc))
+            if self.cancel_event.is_set():  # cancelado ou a fechar: não mostrar login
+                self.sync_failed.emit("Sincronização cancelada. Os PDFs já gerados ficaram guardados.")
+                return
+            if self.session.is_open:
+                self.session.show_login()
+            if self.session.is_open:  # show_login pode ter detetado o Chrome fechado
+                self.needs_login.emit(str(exc))
+            else:
+                self.sync_failed.emit(str(exc))
         except Exception as exc:  # noqa: BLE001
             self.log.emit(traceback.format_exc())
             self.sync_failed.emit(f"Erro na sincronização:\n{exc}")
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, auto_open: bool = False):
+    """Fluxo: o utilizador escolhe tipo, período e pasta → clica em «Entrar na AT e
+    descarregar» → o Chrome abre no login → depois do login o Chrome minimiza e o
+    progresso segue nesta janela."""
+
+    def __init__(self):
         super().__init__()
         self.setWindowTitle("WebFaturas")
-        self.resize(820, 680)
-        self.auto_synced = False
+        self.resize(820, 700)
+        self.pending_sync = False  # clicou no botão e está à espera do login
+        self.logged_in = False     # último estado conhecido da sessão
+        # Depois de uma sessão perdida, só aceitar 'logado' depois de ver 'não logado'
+        # (senão a deteção pelo endereço relançava o sync em ciclo).
+        self.awaiting_logout = False
+        self.relogin_count = 0
         self.syncing = False
         self.closing = False
         self.force_close = False
@@ -163,6 +183,7 @@ class MainWindow(QMainWindow):
         self.worker.progress.connect(self.on_progress)
         self.worker.sync_done.connect(self.on_sync_done)
         self.worker.sync_failed.connect(self.on_sync_failed)
+        self.worker.needs_login.connect(self.on_needs_login)
 
         self.login_timer = QTimer(self)
         self.login_timer.setInterval(2000)
@@ -180,25 +201,9 @@ class MainWindow(QMainWindow):
         subtitle.setStyleSheet("color: #98a2b3; font-size: 13px;")
         layout.addWidget(title)
         layout.addWidget(subtitle)
+        layout.addSpacing(6)
 
-        panel = QFrame()
-        panel.setObjectName("statusPanel")
-        panel.setStyleSheet(
-            "#statusPanel { background: #f2f4f7; border-radius: 10px; }"
-            "#statusPanel QLabel { color: #101828; font-size: 13px; padding: 10px; }"
-        )
-        panel_layout = QVBoxLayout(panel)
-        self.status = QLabel("A abrir o Portal das Finanças… Faz login na janela que abrir; o resto é automático.")
-        self.status.setWordWrap(True)
-        panel_layout.addWidget(self.status)
-        layout.addWidget(panel)
-
-        self.open_btn = QPushButton("Abrir Portal das Finanças")
-        self.open_btn.setMinimumHeight(40)
-        self.open_btn.clicked.connect(self.open_portal)
-        layout.addWidget(self.open_btn)
-
-        # filtros
+        # 1) o que descarregar
         form = QGridLayout()
         form.setHorizontalSpacing(10)
         self.kind = QComboBox()
@@ -215,7 +220,7 @@ class MainWindow(QMainWindow):
             self.kind.setCurrentIndex(saved_kind)
         self.out_dir.editingFinished.connect(lambda: self.settings.setValue("out_dir", self.out_dir.text()))
         self.kind.currentIndexChanged.connect(lambda _i: self.settings.setValue("kind", self.kind.currentData()))
-        browse = QPushButton("Escolher…")
+        self.browse_btn = browse = QPushButton("Escolher…")
         browse.clicked.connect(self.choose_dir)
 
         form.addWidget(QLabel("Tipo"), 0, 0)
@@ -231,26 +236,41 @@ class MainWindow(QMainWindow):
         form.addLayout(dir_row, 2, 1, 1, 3)
         layout.addLayout(form)
 
-        self.auto_sync = QCheckBox("Sincronizar automaticamente assim que o login for detetado")
-        self.auto_sync.setChecked(self.settings.value("auto_sync", True, type=bool))
-        self.auto_sync.toggled.connect(lambda on: self.settings.setValue("auto_sync", on))
-        layout.addWidget(self.auto_sync)
+        # 2) um só botão: abre o Chrome no login e, depois do login, descarrega
+        self.go_btn = QPushButton("Entrar na AT e descarregar")
+        self.go_btn.setMinimumHeight(48)
+        self.go_btn.setStyleSheet(
+            "QPushButton { background: #1570ef; color: white; font-size: 15px; font-weight: 600;"
+            " border: none; border-radius: 8px; }"
+            "QPushButton:hover { background: #175cd3; }"
+            "QPushButton:disabled { background: #84adf0; color: #eef4ff; }"
+        )
+        self.go_btn.clicked.connect(self.go)
+        layout.addWidget(self.go_btn)
+
+        # 3) acompanhar
+        panel = QFrame()
+        panel.setObjectName("statusPanel")
+        panel.setStyleSheet(
+            "#statusPanel { background: #f2f4f7; border-radius: 10px; }"
+            "#statusPanel QLabel { color: #101828; font-size: 13px; padding: 10px; }"
+        )
+        panel_layout = QVBoxLayout(panel)
+        self.status = QLabel("Escolhe o período e a pasta e clica em «Entrar na AT e descarregar».")
+        self.status.setWordWrap(True)
+        panel_layout.addWidget(self.status)
+        layout.addWidget(panel)
 
         buttons = QHBoxLayout()
-        self.sync_btn = QPushButton("Sincronizar agora")
-        self.sync_btn.setMinimumHeight(40)
-        self.sync_btn.setEnabled(False)
-        self.sync_btn.clicked.connect(self.start_sync)
         self.cancel_btn = QPushButton("Cancelar")
-        self.cancel_btn.setMinimumHeight(40)
+        self.cancel_btn.setMinimumHeight(36)
         self.cancel_btn.setEnabled(False)
         self.cancel_btn.clicked.connect(self.cancel_sync)
         self.folder_btn = QPushButton("Abrir pasta")
-        self.folder_btn.setMinimumHeight(40)
+        self.folder_btn.setMinimumHeight(36)
         self.folder_btn.clicked.connect(self.open_folder)
-        buttons.addWidget(self.sync_btn, 2)
-        buttons.addWidget(self.cancel_btn, 1)
-        buttons.addWidget(self.folder_btn, 1)
+        buttons.addWidget(self.cancel_btn)
+        buttons.addWidget(self.folder_btn)
         layout.addLayout(buttons)
 
         self.progress_bar = QProgressBar()
@@ -271,9 +291,6 @@ class MainWindow(QMainWindow):
         note.setStyleSheet("color: #98a2b3; font-size: 12px;")
         layout.addWidget(note)
         self.setCentralWidget(central)
-
-        if auto_open:
-            QTimer.singleShot(300, self.open_portal)
 
     def _last_ok(self):
         """Data até onde tudo já foi sincronizado sem erros (ou None)."""
@@ -306,39 +323,70 @@ class MainWindow(QMainWindow):
         self.log_box.appendPlainText(text)
         _write_log(text + "\n")
 
-    def open_portal(self):
-        self.open_btn.setEnabled(False)
-        self.worker.open_portal()
+    def _dates_ok(self) -> bool:
+        if self.start.date() > self.end.date():
+            self.set_status("Datas inválidas: «De» é depois de «Até».")
+            return False
+        return True
+
+    def go(self):
+        """Botão principal: abre o Chrome no login (ou reaproveita a sessão) e fica à
+        espera do login para descarregar."""
+        if self.syncing or self.pending_sync or not self._dates_ok():
+            return
+        self.settings.setValue("out_dir", self.out_dir.text())
+        self.pending_sync = True
+        self.awaiting_logout = False
+        self.relogin_count = 0
+        self._set_busy(True)
+        if self.logged_in and self.login_timer.isActive():
+            self._start_pending()  # sessão já aberta: descarrega logo
+        else:
+            self.worker.open_portal()
+
+    def _set_busy(self, busy: bool):
+        """Enquanto espera o login ou descarrega, o formulário fica bloqueado: o que se
+        descarrega é o que estava escolhido quando se clicou no botão."""
+        for widget in (self.kind, self.start, self.end, self.out_dir, self.browse_btn, self.go_btn):
+            widget.setEnabled(not busy)
+        self.cancel_btn.setEnabled(busy)
+
+    def _start_pending(self):
+        self.pending_sync = False
+        if not self.start_sync():
+            self._set_busy(False)
+
+    def _bring_to_front(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
 
     @Slot(bool)
     def on_opened(self, ok):
         if self.closing:
             return
-        self.open_btn.setEnabled(True)
         if ok:
-            self.sync_btn.setEnabled(not self.syncing)
             if not self.login_timer.isActive():
                 self.login_timer.start()
-        else:
-            self.login_timer.stop()
-            self.auto_synced = False  # reabrir o navegador volta a permitir auto-sync
-            self.sync_btn.setEnabled(False)
-            if not self.syncing:
-                self.set_status("O navegador está fechado. Clica em 'Abrir Portal das Finanças' para voltar a entrar.")
+            return
+        # Chrome fechado (pelo utilizador ou por erro ao abrir)
+        self.login_timer.stop()
+        self.logged_in = False
+        self.awaiting_logout = False
+        if not self.syncing:
+            self.pending_sync = False
+            self._set_busy(False)
+            self.set_status("A janela do Chrome foi fechada. Clica em «Entrar na AT e descarregar» para voltar a entrar.")
 
     @Slot(bool)
     def on_login_state(self, logged):
-        if self.syncing or self.closing:
+        self.logged_in = logged
+        if self.awaiting_logout:
+            if not logged:
+                self.awaiting_logout = False  # a página de login já está à vista
             return
-        if not logged:
-            self.auto_synced = False  # logout / sessão expirada: volta a sincronizar no próximo login
-            return
-        if self.auto_sync.isChecked() and not self.auto_synced:
-            # A app pode ficar aberta dias: o período automático acaba sempre hoje.
-            self.end.setDate(QDate.currentDate())
-            self.auto_synced = self.start_sync()
-        elif self.status.text().startswith("Portal aberto"):
-            self.set_status("Login detetado. Pronto para sincronizar.")
+        if logged and self.pending_sync and not self.syncing and not self.closing:
+            self._start_pending()
 
     def choose_dir(self):
         path = QFileDialog.getExistingDirectory(self, "Pasta para guardar os PDFs", self.out_dir.text())
@@ -353,27 +401,54 @@ class MainWindow(QMainWindow):
 
     def start_sync(self) -> bool:
         """Devolve True se a sincronização arrancou."""
-        if self.syncing:
+        if self.syncing or not self._dates_ok():
             return False
         start, end = self.start.date().toPython(), self.end.date().toPython()
-        if start > end:
-            self.set_status("Datas inválidas: a data inicial é posterior à data final.")
-            return False
         self.syncing = True
         self.current_start = start
         self.current_end = end
         self.worker.cancel_event.clear()
-        self.sync_btn.setEnabled(False)
-        self.cancel_btn.setEnabled(True)
+        self._set_busy(True)
         self.progress_bar.setValue(0)
+        self.set_status("Login feito. A descarregar… (o Chrome fica minimizado, acompanha aqui)")
         self.append_log(f"--- Sincronização {start:%d/%m/%Y} → {end:%d/%m/%Y}")
         self.worker.sync(self.kind.currentData(), start.isoformat(), end.isoformat(), self.out_dir.text())
+        self._bring_to_front()
         return True
 
     def cancel_sync(self):
+        if self.pending_sync and not self.syncing:
+            # ainda à espera do login: só desiste
+            self.pending_sync = False
+            self.awaiting_logout = False
+            self._set_busy(False)
+            self.set_status("Cancelado. Clica em «Entrar na AT e descarregar» quando quiseres.")
+            return
         self.worker.cancel_event.set()
         self.cancel_btn.setEnabled(False)
         self.set_status("A cancelar…")
+
+    @Slot(str)
+    def on_needs_login(self, message):
+        """Sessão expirou a meio: o Chrome voltou a aparecer; depois do novo login continua."""
+        self.append_log(message)
+        if self.worker.cancel_event.is_set() or self.closing:
+            self._sync_finished()
+            self.set_status("Cancelado. Os PDFs já descarregados ficaram guardados.")
+            return
+        self.relogin_count += 1
+        if self.relogin_count >= 3:
+            self._sync_finished()
+            self.set_status("O Portal continua a recusar a sessão. Fecha o Chrome, abre outra vez e tenta de novo.")
+            QMessageBox.warning(self, "WebFaturas", message)
+            return
+        self.syncing = False
+        self.logged_in = False
+        self.pending_sync = True
+        self.awaiting_logout = True
+        self._set_busy(True)
+        self.set_status("A sessão da AT expirou. Faz login outra vez na janela do Chrome; "
+                        "a app continua sozinha (os PDFs já descarregados ficam).")
 
     @Slot(int, int)
     def on_progress(self, done, total):
@@ -382,9 +457,9 @@ class MainWindow(QMainWindow):
 
     def _sync_finished(self):
         self.syncing = False
-        self.cancel_btn.setEnabled(False)
-        # Só reativa se o navegador continua aberto (o timer só corre nesse caso).
-        self.sync_btn.setEnabled(self.login_timer.isActive())
+        self.pending_sync = False
+        self.awaiting_logout = False
+        self._set_busy(False)
 
     @Slot(dict)
     def on_sync_done(self, stats):
@@ -477,6 +552,6 @@ def main():
     _setup_crash_log()
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
-    window = MainWindow(auto_open=True)
+    window = MainWindow()
     window.show()
     sys.exit(app.exec())

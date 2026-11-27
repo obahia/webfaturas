@@ -256,6 +256,38 @@ class PortalSession:
         except Exception:
             return False
 
+    def set_window_state(self, state: str, page=None) -> None:
+        """Minimiza ('minimized') ou volta a mostrar ('normal') a janela do Chrome,
+        via protocolo de debug do Chrome. Falhas aqui nunca param a sincronização."""
+        if not self._alive():
+            return
+        try:
+            page = page or (self.context.pages[0] if self.context.pages else None)
+            if page is None:
+                return
+            cdp = self.context.new_cdp_session(page)
+            try:
+                window_id = cdp.send("Browser.getWindowForTarget")["windowId"]
+                cdp.send("Browser.setWindowBounds", {"windowId": window_id, "bounds": {"windowState": state}})
+            finally:
+                cdp.detach()
+            if state == "normal":
+                page.bring_to_front()
+        except Exception:  # noqa: BLE001 — cosmético
+            pass
+
+    def show_login(self) -> None:
+        """Sessão perdida: mostra o Chrome e leva-o à página de login. Assim a deteção
+        de login (pelo endereço) só volta a dar 'logado' depois de um login novo."""
+        if not self._alive():
+            return
+        page = self.context.pages[0] if self.context.pages else self.context.new_page()
+        self.set_window_state("normal", page)
+        try:
+            page.goto(CONSULT_URL, wait_until="domcontentloaded", timeout=60000)
+        except Exception:  # noqa: BLE001
+            pass
+
     # ------------------------------------------------------ Faturas e Recibos
     def _enter_recibos(self):
         """Abre Consultar numa aba nova (faz o SSO do acesso.gov.pt) e lê o NIF
@@ -345,6 +377,8 @@ class PortalSession:
         cancelled: Callable[[], bool] = lambda: False,
     ) -> list[dict]:
         tab, nif = self._enter_recibos()
+        # A aba nova pode ter trazido o Chrome para a frente: voltar a minimizar.
+        self.set_window_state("minimized", tab)
         try:
             log(f"NIF da sessão: {nif[:3]}******")
             rows: list[dict] = []

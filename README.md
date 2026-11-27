@@ -6,9 +6,10 @@ Descarrega automaticamente os PDFs de **Portal das Finanças › Faturas e Recib
 
 Requisito: **Google Chrome** instalado.
 
-1. Abre `WebFaturas.exe`.
-2. Abre-se uma janela do Chrome na página de login da AT. Faz login (NIF + senha do subutilizador).
-3. A app deteta o login e descarrega tudo para `Documentos\WebFaturas\adquirente\<ano>\`. No fim abre a pasta.
+1. Abre `WebFaturas.exe`. Escolhe o tipo, o período e a pasta (já vêm preenchidos).
+2. Clica em **Entrar na AT e descarregar**. Abre-se o Chrome na página de login da AT: faz login (NIF + senha do subutilizador).
+3. O Chrome minimiza e acompanhas tudo na app. Os PDFs vão para `<pasta>\adquirente\<ano>\` e no fim a pasta abre sozinha.
+4. Se a sessão da AT expirar a meio, o Chrome volta a aparecer: faz login outra vez e a app continua.
 
 - 1.ª vez: desde 1 de janeiro do ano atual. Depois: a partir de 7 dias antes da última sincronização sem erros.
 - PDFs já descarregados são saltados; podes correr quantas vezes quiseres.
